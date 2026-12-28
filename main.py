@@ -1,120 +1,150 @@
-import io
 import os
+import io
+import tempfile
 import numpy as np
-import soundfile as sf
 import librosa
+import soundfile as sf
 import tensorflow as tf
-from tensorflow.keras import layers, models
-from fastapi import FastAPI, File, UploadFile, Header, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, UploadFile, File, Header, HTTPException
+from fastapi.responses import Response
 
-app = FastAPI()
+app = FastAPI(title="U-Net Audio Denoiser API")
 
-# 1. Build the exact U-Net architecture in code
-def build_unet_denoiser(input_shape=(256, 256, 1)):
-    inputs = layers.Input(shape=input_shape)
+# --- Configuration ---
+MODEL_PATH = os.environ.get("MODEL_PATH", "model.keras")
+API_KEY = os.environ.get("API_KEY", "your-secret-key")
+TARGET_SR = 16000
+MAX_SECONDS = 12  # Safely handles 10-second WAV and MP3 uploads
 
-    # Encoder
-    c1 = layers.Conv2D(32, (3, 3), activation='relu', padding='same')(inputs)
-    c1 = layers.BatchNormalization()(c1)
-    p1 = layers.MaxPooling2D((2, 2))(c1)
-
-    c2 = layers.Conv2D(64, (3, 3), activation='relu', padding='same')(p1)
-    c2 = layers.BatchNormalization()(c2)
-    p2 = layers.MaxPooling2D((2, 2))(c2)
-
-    c3 = layers.Conv2D(128, (3, 3), activation='relu', padding='same')(p2)
-    c3 = layers.BatchNormalization()(c3)
-    p3 = layers.MaxPooling2D((2, 2))(c3)
-
-    # Bottleneck
-    b = layers.Conv2D(256, (3, 3), activation='relu', padding='same')(p3)
-    b = layers.BatchNormalization()(b)
-
-    # Decoder
-    u3 = layers.UpSampling2D((2, 2))(b)
-    u3 = layers.Concatenate()([u3, c3])
-    c4 = layers.Conv2D(128, (3, 3), activation='relu', padding='same')(u3)
-
-    u2 = layers.UpSampling2D((2, 2))(c4)
-    u2 = layers.Concatenate()([u2, c2])
-    c5 = layers.Conv2D(64, (3, 3), activation='relu', padding='same')(u2)
-
-    u1 = layers.UpSampling2D((2, 2))(c5)
-    u1 = layers.Concatenate()([u1, c1])
-    c6 = layers.Conv2D(32, (3, 3), activation='relu', padding='same')(u1)
-
-    outputs = layers.Conv2D(1, (1, 1), activation='sigmoid', padding='same')(c6)
-    return models.Model(inputs, outputs)
-
-# 2. Initialize model and load numerical weights only
-model = build_unet_denoiser()
-model.load_weights("model.weights.h5")
-
-API_SECRET = os.environ.get("API_SECRET", "your-secret-key")
-SR = 16000
-N_FFT = 512
+# STFT settings (used automatically if your U-Net expects a 4D spectrogram input)
+N_FFT = 510       # Produces 256 frequency bins (N_FFT // 2 + 1)
 HOP_LENGTH = 128
 
-def denoise_audio(audio_bytes: bytes) -> io.BytesIO:
-    audio, _ = librosa.load(io.BytesIO(audio_bytes), sr=SR, mono=True)
-    
-    stft = librosa.stft(audio, n_fft=N_FFT, hop_length=HOP_LENGTH)
+# Load model once at startup
+model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+INPUT_SHAPE = model.input_shape  # e.g., (None, 32000, 1) OR (None, 256, 128, 1)
+
+
+def load_audio_bytes(raw_bytes: bytes, filename: str) -> np.ndarray:
+    """Loads WAV directly in RAM or decodes MP3 via ffmpeg/librosa."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext == ".wav":
+        audio, orig_sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+        if audio.ndim > 1:
+            audio = np.mean(audio, axis=1)
+        if orig_sr != TARGET_SR:
+            audio = librosa.resample(audio, orig_sr=orig_sr, target_sr=TARGET_SR)
+        return audio
+
+    # Fallback for .mp3, .m4a, .ogg, etc.
+    suffix = ext if ext else ".mp3"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+        tmp.write(raw_bytes)
+        tmp.flush()
+        audio, _ = librosa.load(tmp.name, sr=TARGET_SR, mono=True)
+    return audio
+
+
+def denoise_1d_waveform(audio: np.ndarray) -> np.ndarray:
+    """Runs chunked inference for 1D U-Net models: (batch, samples, 1)."""
+    chunk_samples = INPUT_SHAPE[1] or 32000
+    orig_len = len(audio)
+
+    remainder = orig_len % chunk_samples
+    if remainder != 0:
+        audio = np.pad(audio, (0, chunk_samples - remainder))
+
+    chunks = audio.reshape(-1, chunk_samples)
+    model_in = np.expand_dims(chunks, axis=-1).astype(np.float32)
+
+    preds = model.predict(model_in, verbose=0)
+    denoised = preds.squeeze(-1).reshape(-1)
+    return denoised[:orig_len]
+
+
+def denoise_2d_spectrogram(audio: np.ndarray) -> np.ndarray:
+    """Runs chunked inference for 2D STFT U-Net models: (batch, freq_bins, frames, 1)."""
+    freq_bins = INPUT_SHAPE[1] or 256
+    time_frames = INPUT_SHAPE[2] or 128
+    n_fft = (freq_bins - 1) * 2
+
+    stft = librosa.stft(audio, n_fft=n_fft, hop_length=HOP_LENGTH)
     mag = np.abs(stft)
     phase = np.angle(stft)
-    
-    mag_256 = mag[:256, :]
-    log_mag = np.log1p(mag_256)
-    
+
+    # Log-compress magnitude
+    log_mag = np.log1p(mag)
     orig_frames = log_mag.shape[1]
-    pad_frames = (256 - (orig_frames % 256)) % 256
-    log_mag_padded = np.pad(log_mag, ((0, 0), (0, pad_frames)), mode='constant')
-    
-    num_chunks = log_mag_padded.shape[1] // 256
-    clean_mag_chunks = []
-    
-    for i in range(num_chunks):
-        chunk = log_mag_padded[:, i*256 : (i+1)*256]
-        inp = np.transpose(chunk, (1, 0))[np.newaxis, ..., np.newaxis]
-        
-        mask = model.predict(inp, verbose=0)[0, ..., 0]
-        mask = np.transpose(mask, (1, 0))
-        
-        orig_chunk_mag = (
-            mag_256[:, i*256 : (i+1)*256]
-            if i < num_chunks - 1
-            else np.pad(mag_256[:, i*256:], ((0, 0), (0, pad_frames)))
-        )
-        clean_mag_chunks.append(orig_chunk_mag * mask)
-        
-    clean_mag_256 = np.concatenate(clean_mag_chunks, axis=1)[:, :orig_frames]
-    clean_mag_full = np.vstack([clean_mag_256, np.zeros((1, orig_frames))])
-    
-    clean_stft = clean_mag_full * np.exp(1j * phase)
-    clean_audio = librosa.istft(clean_stft, hop_length=HOP_LENGTH, length=len(audio))
-    
-    output_buffer = io.BytesIO()
-    sf.write(output_buffer, clean_audio, SR, format='WAV')
-    output_buffer.seek(0)
-    return output_buffer
+
+    # Pad time frames to an exact multiple of time_frames
+    remainder = orig_frames % time_frames
+    if remainder != 0:
+        pad_width = time_frames - remainder
+        log_mag_padded = np.pad(log_mag, ((0, 0), (0, pad_width)))
+    else:
+        log_mag_padded = log_mag
+
+    # Slice into patches of (freq_bins, time_frames)
+    num_chunks = log_mag_padded.shape[1] // time_frames
+    patches = np.split(log_mag_padded, num_chunks, axis=1)
+    model_in = np.stack(patches, axis=0)[..., np.newaxis].astype(np.float32)
+
+    preds = model.predict(model_in, verbose=0).squeeze(-1)
+
+    # Stitch patches back together
+    denoised_log_mag = np.concatenate(list(preds), axis=1)[:, :orig_frames]
+    denoised_mag = np.expm1(np.maximum(denoised_log_mag, 0.0))
+
+    # Reconstruct audio using original phase
+    denoised_stft = denoised_mag * np.exp(1j * phase)
+    denoised_audio = librosa.istft(denoised_stft, hop_length=HOP_LENGTH, length=len(audio))
+    return denoised_audio
+
 
 @app.get("/")
-def health_check():
-    return {"status": "Denoiser API is running"}
+def health():
+    return {"status": "ok", "model_input_shape": str(INPUT_SHAPE)}
 
-@app.post("/denoise")
-async def process_audio(
+
+@app.post("/predict")
+async def predict(
     file: UploadFile = File(...),
     x_api_key: str = Header(None)
 ):
-    if x_api_key != API_SECRET:
+    if x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized")
-        
-    audio_bytes = await file.read()
-    cleaned_wav = denoise_audio(audio_bytes)
-    
-    return StreamingResponse(
-        cleaned_wav,
-        media_type="audio/wav",
-        headers={"Content-Disposition": "attachment; filename=cleaned_audio.wav"}
-    )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio file")
+
+    try:
+        audio = load_audio_bytes(raw_bytes, file.filename)
+
+        # Cap at MAX_SECONDS to prevent Wix 14s timeout or RAM spikes
+        max_samples = TARGET_SR * MAX_SECONDS
+        if len(audio) > max_samples:
+            audio = audio[:max_samples]
+
+        # Normalize peak amplitude safely before inference
+        peak = np.max(np.abs(audio))
+        if peak > 0:
+            audio = audio / peak
+
+        # Automatically route based on U-Net input dimensions
+        if len(INPUT_SHAPE) == 4:
+            denoised = denoise_2d_spectrogram(audio)
+        else:
+            denoised = denoise_1d_waveform(audio)
+
+        # Restore original volume scale and prevent clipping
+        if peak > 0:
+            denoised = denoised * peak
+        denoised = np.clip(denoised, -1.0, 1.0)
+
+        out_buf = io.BytesIO()
+        sf.write(out_buf, denoised, TARGET_SR, format="WAV")
+        return Response(content=out_buf.getvalue(), media_type="audio/wav")
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Denoising failed: {str(e)}")
